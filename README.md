@@ -71,7 +71,7 @@ Designed for both current Nano protocol compatibility and seamless **dual-scheme
 
 ## 3. SoC Integration, Drivers & U-Boot Reuse Strategy
 
-You **do not** need to write U-Boot or standard peripheral drivers from scratch:
+**No** need to write U-Boot or standard peripheral drivers from scratch:
 
 1. **Reuse ~95% of U-Boot + OpenSBI:**
    * License/integrate standard IP for PCIe Root Complex, DDR/LPDDR controller, Ethernet MAC (or external PCIe RTL8127 10GbE), 16550 UART, and RISC-V CLINT/PLIC.
