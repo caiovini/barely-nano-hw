@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
 
     dut->rst_n = 0;
     dut->start = 0;
+    dut->scrub = 0;
     tick(dut);
     tick(dut);
     dut->rst_n = 1;
@@ -116,6 +117,19 @@ int main(int argc, char **argv) {
     check_shake256(
         dut, "FIPS202 SHAKE256(\"abc\")", "abc",
         "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739");
+
+    // Verify 1-cycle state scrub clears all 1600 state bits
+    dut->scrub = 1;
+    tick(dut);
+    dut->scrub = 0;
+    for (int w = 0; w < 50; w++) {
+        if (dut->state_out[w] != 0) {
+            std::fprintf(stderr, "[FAIL] State scrub failed at word %d: 0x%08x\n",
+                         w, dut->state_out[w]);
+            return 1;
+        }
+    }
+    std::printf("[PASS] %-30s (1 cycle)\n", "State scrub zeroize (1600b)");
 
     delete dut;
     std::printf("All keccak_f1600 tests PASSED.\n");

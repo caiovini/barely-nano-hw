@@ -99,7 +99,7 @@ All RTL will be written in **SystemVerilog (`.sv`)**, simulated with **Verilator
 - [x] **Phase 1 — Protocol-Exact Crypto Cores (`.sv` + Golden Vector Testbenches)**
   - [x] `rtl/crypto/blake2b_core.sv` & `blake2b_pow.sv` — Pipelined 12-cycle Blake2b-512 compression + PoW check
   - [x] `rtl/crypto/ed25519_fe25519.sv` & `ed25519_verify.sv` — Mod-$2^{255}-19$ ALU + full RSNano-compatible verifier
-  - [x] `rtl/crypto/keccak_f1600.sv`, `ntt_12289.sv`, `falcon512_verify.sv` — Post-Quantum FN-DSA (Falcon-512) verifier
+  - [x] `rtl/crypto/keccak_f1600.sv` (+ 1-cycle `scrub`), `keccak_anon_tag.sv`, `ntt_12289.sv`, `falcon512_verify.sv` — Post-Quantum FN-DSA (Falcon-512) verifier & protocol-compatible keyed pseudonymization wrapper
 - [x] **Phase 2 — Ledger, Storage & Network Accelerators**
   - [x] `rtl/btree/btree_search_128.sv` & `btree_shift_dma.sv` — 128-way key-head comparator + 4 KB page-shift DMA
   - [x] `rtl/storage/wal_crc_lz4_dma.sv` — Inline `WAL_CMT2` checksum + LZ4 compressor
@@ -117,9 +117,9 @@ All RTL will be written in **SystemVerilog (`.sv`)**, simulated with **Verilator
 Build, simulate, lint, and synthesize all RTL modules via the [`Makefile`](Makefile):
 
 ```bash
-make build   # Build all 12 Verilator C++17 simulation binaries (--Wall)
-make test    # Run all 12 Phase 1–3 golden-vector & full-system co-sim testbenches
-make lint    # Run Verilator --lint-only --Wall across all 9 top-level RTL modules
+make build   # Build all 13 Verilator C++17 simulation binaries (--Wall)
+make test    # Run all 13 Phase 1–3 golden-vector & full-system co-sim testbenches
+make lint    # Run Verilator --lint-only --Wall across all 10 top-level RTL modules
 make synth   # Run Yosys Xilinx UltraScale+ (xcup) synthesis & resource reports
 ```
 
@@ -130,7 +130,8 @@ make synth   # Run Yosys Xilinx UltraScale+ (xcup) synthesis & resource reports
 | `blake2b_core.sv` | `12` / block | 11,290 | 1,677 | 0 | 0 | RFC 7693, multi-block 200B, Nano Live Genesis OpenBlock hash |
 | `blake2b_pow.sv` | `12` | 22,437 | 1,290 | 0 | 0 | Nano Live Genesis PoW (`0x62F05417DD3FB691`) valid & bad nonce |
 | `ed25519_fe25519.sv` | `1` add / `17` mul | 5,045 | 1,287 | 16 | 0 | 64×64 tiled mod-$2^{255}-19$ ALU (`ed25519_verify`: ~113k cyc/sig, 1-cyc malleable reject) |
-| `keccak_f1600.sv` | `24` / perm | 5,079 | 1,603 | 0 | 0 | FIPS 202 `SHAKE256("")` and `SHAKE256("abc")` |
+| `keccak_f1600.sv` | `24` / perm (`1` scrub) | 5,079 | 1,603 | 0 | 0 | FIPS 202 `SHAKE256("")`, `SHAKE256("abc")`, and 1-cycle 1,600-bit state scrub zeroize |
+| `keccak_anon_tag.sv` | `27` / tag | — *(~5.1k)* | — *(~1.9k)* | 0 | 0 | Keyed `SHAKE256(key_256 \|\| domain_8 \|\| data_256)`, domain separation, key rotation, auto-scrub & `key_zeroize` |
 | `ntt_12289.sv` | `4,608` NTT / `5,632` INTT | 1,127 | 25 | 12 | 1× `RAMB18E2` | Round-trip + negacyclic mul mod $(x^{512}+1, 12289)$; `falcon512_verify`: ~17.7k cyc/sig |
 | `btree_search_128.sv` | `1` | 4,130 | 4,179 | 0 | 0 | 128-way 32-bit key-head comparator + 3-way prefix collision count |
 | `btree_shift_dma.sv` | `16` shift / `426` compact | — | — | — | — | Exact `barely-nano` 4 KB `PAGE_FLAG_SOA` slot shift & live-cell compaction |
@@ -146,3 +147,12 @@ While open-source **Yosys (`0.72+120`)** provides fast, license-free UltraScale+
 2. **No UltraScale+ Bitstream Generation:** Open-source place-and-route (`nextpnr`) does not support generating production bitstreams for Xilinx UltraScale+ / Versal devices.
 3. **No Hardened Vendor IP Integration:** Hardened PCIe Root/Endpoint DMA (`XDMA`/`QDMA`), 10GbE/25GbE MAC + GTY transceivers, and DDR4/HBM memory controllers require Vivado IP Integrator.
 4. **Stricter Built-In SystemVerilog Subset:** Yosys's built-in `read_verilog -sv` lacks full SV-2012/2017 support (e.g., unpacked `localparam` array literals and `return` statements) and produces less aggressive carry-chain (`CARRY8`) and DSP48E2 packing than Vivado—so Vivado is expected to achieve even lower LUT/DSP counts and higher $F_{\max}$.
+
+### Protocol-Compatible Pseudonymity & Auditability (`keccak_anon_tag.sv`)
+
+Because consensus hashes, signatures, and the Nano ledger must remain deterministic and publicly auditable, `keccak_f1600.sv` itself is **unmodified** for Falcon-512 verification. Instead, `rtl/crypto/keccak_anon_tag.sv` provides a separate **node-local, non-consensus** pseudonymization layer (`SHAKE256(key_256 || domain_8 || data_256)`):
+
+* **Zero protocol or ledger impact:** On-chain blocks, `WAL_CMT2` checksums, Ed25519 signatures, and Falcon-512 verification are untouched; existing wallets and nodes require no changes.
+* **Write-only per-boot key & state scrubbing:** `key_reg` is never exposed on outputs, `scrub` wipes all 1,600 Keccak state bits after each tag, and `key_zeroize` clears both key and state immediately.
+* **Domain-separated local uses:** `0x01` (ingress Bloom filter probes against remote collision/probing attacks), `0x02` (peer session pseudonyms in logs/telemetry), and `0x03` (account/block diagnostic aliases).
+* **Complemented by wallet-side ephemeral addresses:** For on-chain payment unlinkability, wallets independently derive fresh standard Nano accounts per receive (still 100% protocol-compatible and auditable). Both layers together provide practical **pseudonymity** without sacrificing ledger auditability or throughput.

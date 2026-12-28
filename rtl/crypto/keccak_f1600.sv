@@ -14,6 +14,7 @@ module keccak_f1600 (
     input  logic          rst_n,
 
     input  logic          start,      // 1-cycle pulse when !busy
+    input  logic          scrub,      // 1-cycle zeroize pulse (clears a_reg to 0)
     input  logic [1599:0] state_in,   // 25 x 64-bit lanes
 
     output logic          busy,
@@ -125,7 +126,15 @@ module keccak_f1600 (
             end
         end else begin
             done <= 1'b0;
-            if (!active) begin
+            if (scrub) begin
+                active    <= 1'b0;
+                round_cnt <= 5'd0;
+                for (int x = 0; x < 5; x++) begin
+                    for (int y = 0; y < 5; y++) begin
+                        a_reg[x][y] <= 64'd0;
+                    end
+                end
+            end else if (!active) begin
                 if (start) begin
                     for (int x = 0; x < 5; x++) begin
                         for (int y = 0; y < 5; y++) begin

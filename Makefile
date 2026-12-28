@@ -10,7 +10,7 @@ VERILATOR_FLAGS := --cc --exe --build -j 0 --Wall --Wno-DECLFILENAME \
 BUILD_DIR := build
 
 .PHONY: all build test clean lint synth \
-        test_blake2b test_ed25519 test_keccak test_ntt test_falcon512 \
+        test_blake2b test_ed25519 test_keccak test_keccak_anon test_ntt test_falcon512 \
         test_btree test_wal_lz4 test_ingress test_rocc test_soc
 
 all: test
@@ -19,6 +19,7 @@ build: $(BUILD_DIR)/tb_blake2b/Vblake2b_core \
        $(BUILD_DIR)/tb_blake2b_pow/Vblake2b_pow \
        $(BUILD_DIR)/tb_ed25519/Ved25519_verify \
        $(BUILD_DIR)/tb_keccak/Vkeccak_f1600 \
+       $(BUILD_DIR)/tb_keccak_anon/Vkeccak_anon_tag \
        $(BUILD_DIR)/tb_ntt/Vntt_12289 \
        $(BUILD_DIR)/tb_falcon512/Vfalcon512_verify \
        $(BUILD_DIR)/tb_btree_search/Vbtree_search_128 \
@@ -78,6 +79,16 @@ $(BUILD_DIR)/tb_keccak/Vkeccak_f1600: rtl/crypto/keccak_f1600.sv tb/crypto/tb_ke
 test_keccak: $(BUILD_DIR)/tb_keccak/Vkeccak_f1600
 	@echo "=== Running Keccak-f[1600] Testbench ==="
 	./$(BUILD_DIR)/tb_keccak/Vkeccak_f1600
+
+$(BUILD_DIR)/tb_keccak_anon/Vkeccak_anon_tag: rtl/crypto/keccak_f1600.sv rtl/crypto/keccak_anon_tag.sv tb/crypto/tb_keccak_anon_tag.cpp
+	@mkdir -p $(BUILD_DIR)/tb_keccak_anon
+	$(VERILATOR) $(VERILATOR_FLAGS) --Mdir $(BUILD_DIR)/tb_keccak_anon \
+		--top-module keccak_anon_tag \
+		rtl/crypto/keccak_f1600.sv rtl/crypto/keccak_anon_tag.sv $(CURDIR)/tb/crypto/tb_keccak_anon_tag.cpp
+
+test_keccak_anon: $(BUILD_DIR)/tb_keccak_anon/Vkeccak_anon_tag
+	@echo "=== Running Keccak Keyed Pseudonymization Testbench ==="
+	./$(BUILD_DIR)/tb_keccak_anon/Vkeccak_anon_tag
 
 $(BUILD_DIR)/tb_ntt/Vntt_12289: rtl/crypto/ntt_12289.sv tb/crypto/tb_ntt.cpp
 	@mkdir -p $(BUILD_DIR)/tb_ntt
@@ -202,13 +213,14 @@ test_soc: $(BUILD_DIR)/tb_soc/Vnano_axi4lite_soc
 # ----------------------------------------------------------------------------
 # Aggregate Targets
 # ----------------------------------------------------------------------------
-test: test_blake2b test_ed25519 test_keccak test_ntt test_falcon512 \
+test: test_blake2b test_ed25519 test_keccak test_keccak_anon test_ntt test_falcon512 \
       test_btree test_wal_lz4 test_ingress test_rocc test_soc
 	@echo "=== ALL PHASE 1, 2 & 3 TESTS PASSED ==="
 
 lint:
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module blake2b_pow rtl/crypto/blake2b_core.sv rtl/crypto/blake2b_pow.sv
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module ed25519_verify $(ED25519_SRCS)
+	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module keccak_anon_tag rtl/crypto/keccak_f1600.sv rtl/crypto/keccak_anon_tag.sv
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module falcon512_verify $(FALCON_SRCS)
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module btree_search_128 rtl/btree/btree_search_128.sv
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module btree_shift_dma rtl/btree/btree_shift_dma.sv

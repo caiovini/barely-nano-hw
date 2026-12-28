@@ -59,6 +59,7 @@ module falcon512_verify (
         .clk       (clk),
         .rst_n     (rst_n),
         .start     (k_start),
+        .scrub     (1'b0),
         .state_in  (k_state_in),
         .busy      (k_busy),
         .done      (k_done),
