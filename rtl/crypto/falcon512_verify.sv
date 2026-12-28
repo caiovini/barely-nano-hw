@@ -141,12 +141,9 @@ module falcon512_verify (
         // Stage A: SHAKE256 Hash-to-Point
         ST_H2P_PERM_WAIT,
         ST_H2P_SAMPLE,
-        // Stage B: Golomb-Rice Compressed Signature Decoder
-        ST_DEC_SIGN,
-        ST_DEC_LOW,
-        ST_DEC_HIGH,
-        ST_DEC_TRAIL_BITS,
-        ST_DEC_TRAIL_BYTES,
+        // Stage B: Barrel-Shifted Golomb-Rice Decoder (1 coeff/cyc + 1B/cyc refill)
+        ST_DEC_COEFF,
+        ST_DEC_TRAIL,
         // Stage C: NTT(s2) -> Pointwise Mul(h_ntt) -> INTT
         ST_NTT_WAIT,
         ST_PWMUL_RD,
@@ -170,14 +167,26 @@ module falcon512_verify (
     logic [6:0]    h2p_word_idx; // 0..67 (68 x 2B samples per 136B rate block)
     logic [9:0]    c_idx;        // 0..512
 
-    // Golomb-Rice decoder registers
+    // Golomb-Rice 32-bit MSB-first barrel-shifter decoder registers
     logic [9:0]    dec_byte_idx;
-    logic [2:0]    dec_bit_pos;  // 7 down to 0 (MSB-first within byte)
     logic [9:0]    dec_coeff_idx;
-    logic          dec_sign;
-    logic [6:0]    dec_low;
-    logic [2:0]    dec_low_cnt;
-    logic [4:0]    dec_high;
+    logic [31:0]   bit_buf;
+    logic [5:0]    bit_cnt;
+
+    // Combinational LZC over bit_buf[23:8] (unary quotient: 0..15 zeroes + '1')
+    logic          unary_found;
+    logic [3:0]    unary_lzc;
+
+    always_comb begin
+        unary_found = 1'b0;
+        unary_lzc   = 4'd0;
+        for (int i = 0; i < 16; i++) begin
+            if (!unary_found && bit_buf[23 - i]) begin
+                unary_found = 1'b1;
+                unary_lzc   = i[3:0];
+            end
+        end
+    end
 
     // Pointwise mul & norm registers
     logic [8:0]    poly_idx;
@@ -204,20 +213,6 @@ module falcon512_verify (
         end
     end
 
-    // Combinational current bit from sig_mem
-    logic cur_bit;
-    assign cur_bit = sig_mem[dec_byte_idx][dec_bit_pos];
-
-    // Helper task to advance bit cursor by 1 bit
-    task automatic advance_bit();
-        if (dec_bit_pos == 3'd0) begin
-            dec_bit_pos  <= 3'd7;
-            dec_byte_idx <= dec_byte_idx + 10'd1;
-        end else begin
-            dec_bit_pos <= dec_bit_pos - 3'd1;
-        end
-    endtask
-
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state         <= ST_IDLE;
@@ -235,12 +230,9 @@ module falcon512_verify (
             h2p_word_idx  <= 7'd0;
             c_idx         <= 10'd0;
             dec_byte_idx  <= 10'd0;
-            dec_bit_pos   <= 3'd7;
             dec_coeff_idx <= 10'd0;
-            dec_sign      <= 1'b0;
-            dec_low       <= 7'd0;
-            dec_low_cnt   <= 3'd0;
-            dec_high      <= 5'd0;
+            bit_buf       <= 32'd0;
+            bit_cnt       <= 6'd0;
             poly_idx      <= 9'd0;
             norm2_acc     <= 36'd0;
         end else begin
@@ -292,11 +284,12 @@ module falcon512_verify (
 
                 ST_H2P_SAMPLE: begin
                     if (c_idx == 10'd512) begin
-                        // Start Stage B: Golomb-Rice decode
+                        // Start Stage B: Barrel-shift Golomb-Rice decode
                         dec_byte_idx  <= 10'd0;
-                        dec_bit_pos   <= 3'd7;
                         dec_coeff_idx <= 10'd0;
-                        state         <= ST_DEC_SIGN;
+                        bit_buf       <= 32'd0;
+                        bit_cnt       <= 6'd0;
+                        state         <= ST_DEC_COEFF;
                     end else if (h2p_word_idx == 7'd68) begin
                         // Need next 136-byte SHAKE256 squeeze block
                         k_state_in <= k_buf;
@@ -317,121 +310,67 @@ module falcon512_verify (
                 end
 
                 // -------------------------------------------------------------
-                // Stage B: Hardware Golomb-Rice Compressed Signature Decoder
+                // Stage B: Barrel-Shift + LZC Golomb-Rice Decoder (1 coeff/cyc)
                 // -------------------------------------------------------------
-                ST_DEC_SIGN: begin
+                ST_DEC_COEFF: begin
                     if (dec_coeff_idx == 10'd512) begin
-                        // Check remaining padding bits in current byte
-                        if (dec_bit_pos != 3'd7) begin
-                            state <= ST_DEC_TRAIL_BITS;
-                        end else begin
-                            state <= ST_DEC_TRAIL_BYTES;
-                        end
-                    end else if (dec_byte_idx >= sig_len_q) begin
-                        // Truncated signature
-                        sig_valid <= 1'b0;
-                        done      <= 1'b1;
-                        state     <= ST_IDLE;
+                        state <= ST_DEC_TRAIL;
+                    end else if (bit_cnt <= 6'd24 && dec_byte_idx < sig_len_q) begin
+                        logic [5:0] sh;
+                        sh           = 6'd24 - bit_cnt;
+                        bit_buf      <= bit_buf | ({24'd0, sig_mem[dec_byte_idx]} << sh);
+                        bit_cnt      <= bit_cnt + 6'd8;
+                        dec_byte_idx <= dec_byte_idx + 10'd1;
                     end else begin
-                        dec_sign    <= cur_bit;
-                        dec_low     <= 7'd0;
-                        dec_low_cnt <= 3'd0;
-                        advance_bit();
-                        state       <= ST_DEC_LOW;
-                    end
-                end
-
-                ST_DEC_LOW: begin
-                    if (dec_byte_idx >= sig_len_q) begin
-                        sig_valid <= 1'b0;
-                        done      <= 1'b1;
-                        state     <= ST_IDLE;
-                    end else begin
-                        dec_low <= {dec_low[5:0], cur_bit};
-                        advance_bit();
-                        if (dec_low_cnt == 3'd6) begin
-                            dec_high <= 5'd0;
-                            state    <= ST_DEC_HIGH;
-                        end else begin
-                            dec_low_cnt <= dec_low_cnt + 3'd1;
-                        end
-                    end
-                end
-
-                ST_DEC_HIGH: begin
-                    if (dec_byte_idx >= sig_len_q) begin
-                        sig_valid <= 1'b0;
-                        done      <= 1'b1;
-                        state     <= ST_IDLE;
-                    end else if (cur_bit == 1'b0) begin
-                        if (dec_high >= 5'd15) begin
-                            // Magnitude >= 2048: invalid per Falcon-512 spec
-                            sig_valid <= 1'b0;
-                            done      <= 1'b1;
-                            state     <= ST_IDLE;
-                        end else begin
-                            dec_high <= dec_high + 5'd1;
-                            advance_bit();
-                        end
-                    end else begin
-                        // Terminating '1' bit of unary quotient
-                        logic [11:0] mag;
-                        logic [23:0] mag_sq;
+                        logic        s_bit;
+                        logic [6:0]  low7;
+                        logic [5:0]  consumed;
+                        logic [10:0] mag;
+                        logic [21:0] mag_sq;
                         logic [13:0] s2_mod;
-                        mag = {dec_high[4:0], dec_low};
-                        advance_bit();
 
-                        // Strict canonical check: reject -0
-                        if (dec_sign && (mag == 12'd0)) begin
+                        s_bit    = bit_buf[31];
+                        low7     = bit_buf[30:24];
+                        consumed = 6'd9 + {2'd0, unary_lzc};
+                        mag      = {unary_lzc, low7};
+
+                        if (!unary_found || (consumed > bit_cnt) || (s_bit && mag == 11'd0)) begin
+                            // Truncated, magnitude >= 2048, or illegal -0
                             sig_valid <= 1'b0;
                             done      <= 1'b1;
                             state     <= ST_IDLE;
                         end else begin
-                            mag_sq        = {12'd0, mag} * {12'd0, mag};
-                            norm2_acc     <= norm2_acc + {12'd0, mag_sq};
-                            s2_mod        = (dec_sign) ? (14'd12289 - {2'd0, mag}) : {2'd0, mag};
+                            mag_sq        = mag * mag;
+                            norm2_acc     <= norm2_acc + {14'd0, mag_sq};
+                            s2_mod        = s_bit ? (14'd12289 - {3'd0, mag}) : {3'd0, mag};
+                            bit_buf       <= bit_buf << consumed;
+                            bit_cnt       <= bit_cnt - consumed;
                             dec_ntt_we    <= 1'b1;
                             dec_ntt_addr  <= dec_coeff_idx[8:0];
                             dec_ntt_wdata <= s2_mod;
                             dec_coeff_idx <= dec_coeff_idx + 10'd1;
-                            state         <= ST_DEC_SIGN;
                         end
                     end
                 end
 
-                ST_DEC_TRAIL_BITS: begin
-                    if (dec_byte_idx >= sig_len_q) begin
-                        // Done checking trailing bits
-                        ntt_is_intt <= 1'b0;
-                        ntt_start   <= 1'b1;
-                        state       <= ST_NTT_WAIT;
-                    end else if (cur_bit != 1'b0) begin
-                        // Non-zero padding bit -> reject
+                ST_DEC_TRAIL: begin
+                    if (bit_buf != 32'd0) begin
+                        // Non-zero trailing padding bit -> reject
                         sig_valid <= 1'b0;
                         done      <= 1'b1;
                         state     <= ST_IDLE;
-                    end else if (dec_bit_pos == 3'd0) begin
-                        dec_bit_pos  <= 3'd7;
-                        dec_byte_idx <= dec_byte_idx + 10'd1;
-                        state        <= ST_DEC_TRAIL_BYTES;
+                    end else if (dec_byte_idx < sig_len_q) begin
+                        if (sig_mem[dec_byte_idx] != 8'd0) begin
+                            sig_valid <= 1'b0;
+                            done      <= 1'b1;
+                            state     <= ST_IDLE;
+                        end else begin
+                            dec_byte_idx <= dec_byte_idx + 10'd1;
+                        end
                     end else begin
-                        dec_bit_pos <= dec_bit_pos - 3'd1;
-                    end
-                end
-
-                ST_DEC_TRAIL_BYTES: begin
-                    if (dec_byte_idx >= sig_len_q) begin
-                        // Launch Stage C: Forward NTT(s2)
                         ntt_is_intt <= 1'b0;
                         ntt_start   <= 1'b1;
                         state       <= ST_NTT_WAIT;
-                    end else if (sig_mem[dec_byte_idx] != 8'd0) begin
-                        // Non-zero trailing padding byte -> reject
-                        sig_valid <= 1'b0;
-                        done      <= 1'b1;
-                        state     <= ST_IDLE;
-                    end else begin
-                        dec_byte_idx <= dec_byte_idx + 10'd1;
                     end
                 end
 

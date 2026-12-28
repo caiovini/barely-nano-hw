@@ -104,6 +104,7 @@ All RTL will be written in **SystemVerilog (`.sv`)**, simulated with **Verilator
   - [x] `rtl/btree/btree_search_128.sv` & `btree_shift_dma.sv` — 128-way key-head comparator + 4 KB page-shift DMA
   - [x] `rtl/storage/wal_crc_lz4_dma.sv` — Inline `WAL_CMT2` checksum + LZ4 compressor
   - [x] `rtl/net/nano_ingress_filter.sv` — Wire parser, PoW filter, SRAM Bloom & `ShortHashCache` / `Confirm V3` resolver
+  - [x] `rtl/net/rino_ingress_filter.sv` & `rtl/soc/rino_falcon_pool.sv` — Pure post-quantum `rino` (`RinoStateBlock` `864 B` / `RinoOpenBlock` `1,768 B`, unified `SHAKE256` PoW, `Confirm V3` `2 B` Link-ID) + symmetric 4-lane Falcon-512 pool
 - [ ] **Phase 3 — RV64 SoC Integration (RoCC + AXI4)**
   - [x] `rtl/soc/hw_work_queue.sv`, `nano_rocc_accel.sv` & `nano_axi4lite_soc.sv` — RoCC custom-0 interface, hardware inter-core work queue & AXI4-Lite MMIO SoC wrapper (+ `sw/barely_nano_hw.rs` `no_std` driver)
   - [x] Full-system Verilator co-simulation (`tb/soc/tb_rocc.cpp`, `tb/soc/tb_soc_cosim.cpp`)
@@ -117,10 +118,11 @@ All RTL will be written in **SystemVerilog (`.sv`)**, simulated with **Verilator
 Build, simulate, lint, and synthesize all RTL modules via the [`Makefile`](Makefile):
 
 ```bash
-make build   # Build all 13 Verilator C++17 simulation binaries (--Wall)
-make test    # Run all 13 Phase 1–3 golden-vector & full-system co-sim testbenches
-make lint    # Run Verilator --lint-only --Wall across all 10 top-level RTL modules
-make synth   # Run Yosys Xilinx UltraScale+ (xcup) synthesis & resource reports
+make build       # Build all 15 Verilator C++17 simulation binaries (--Wall)
+make test        # Run all 15 Phase 1–3 golden-vector & full-system co-sim testbenches
+make lint        # Run Verilator --lint-only --Wall across all 12 top-level RTL modules
+make synth       # Run Yosys Xilinx UltraScale+ (xcup) synthesis & resource reports
+make synth_rino  # Run pure-Rino (Keccak + ping-pong NTT) UltraScale+ synthesis
 ```
 
 ### Empirical Cycle Latencies & Xilinx UltraScale+ Resource Estimates
@@ -130,9 +132,11 @@ make synth   # Run Yosys Xilinx UltraScale+ (xcup) synthesis & resource reports
 | `blake2b_core.sv` | `12` / block | 11,290 | 1,677 | 0 | 0 | RFC 7693, multi-block 200B, Nano Live Genesis OpenBlock hash |
 | `blake2b_pow.sv` | `12` | 22,437 | 1,290 | 0 | 0 | Nano Live Genesis PoW (`0x62F05417DD3FB691`) valid & bad nonce |
 | `ed25519_fe25519.sv` | `1` add / `17` mul | 5,045 | 1,287 | 16 | 0 | 64×64 tiled mod-$2^{255}-19$ ALU (`ed25519_verify`: ~113k cyc/sig, 1-cyc malleable reject) |
-| `keccak_f1600.sv` | `24` / perm (`1` scrub) | 5,079 | 1,603 | 0 | 0 | FIPS 202 `SHAKE256("")`, `SHAKE256("abc")`, and 1-cycle 1,600-bit state scrub zeroize |
-| `keccak_anon_tag.sv` | `27` / tag | — *(~5.1k)* | — *(~1.9k)* | 0 | 0 | Keyed `SHAKE256(key_256 \|\| domain_8 \|\| data_256)`, domain separation, key rotation, auto-scrub & `key_zeroize` |
-| `ntt_12289.sv` | `4,608` NTT / `5,632` INTT | 1,127 | 25 | 12 | 1× `RAMB18E2` | Round-trip + negacyclic mul mod $(x^{512}+1, 12289)$; `falcon512_verify`: ~17.7k cyc/sig |
+| `keccak_f1600.sv` | `24` / perm (`1` scrub) | 3,962 | 1,607 | 0 | 0 | FIPS 202 `SHAKE256("")`, `SHAKE256("abc")`, and 1-cycle 1,600-bit state scrub zeroize |
+| `keccak_anon_tag.sv` | `27` / tag | — *(~4.0k)* | — *(~1.9k)* | 0 | 0 | Keyed `SHAKE256(key_256 \|\| domain_8 \|\| data_256)`, domain separation, key rotation, auto-scrub & `key_zeroize` |
+| `ntt_12289.sv` | **`2,313`** NTT / **`2,826`** INTT | **1,064** | **64** | **12** | **2× `RAMB18E2`** | Ping-pong 1 bfly/cyc, round-trip + negacyclic mul; `falcon512_verify`: **`9,125` cyc/sig** (**1.94×** faster) |
+| `rino_ingress_filter.sv` | `80` / block (`1` Link-ID) | — | — | 0 | 0 | Pure-`rino` `864 B`/`1,768 B` parser, `SHAKE256` hash + PoW, 16Kb Bloom, `Confirm V3` `2 B` Link-ID |
+| `rino_falcon_pool.sv` | **`9,130` / 4 sigs** | — *(~20.1k)* | — *(~6.7k)* | *(48)* | *(8× `RAMB18E2`)* | 4 symmetric Falcon-512 lanes: **`109.5 kBPS` @ 250 MHz** / **`219.1 kBPS` @ 500 MHz** |
 | `btree_search_128.sv` | `1` | 4,130 | 4,179 | 0 | 0 | 128-way 32-bit key-head comparator + 3-way prefix collision count |
 | `btree_shift_dma.sv` | `16` shift / `426` compact | — | — | — | — | Exact `barely-nano` 4 KB `PAGE_FLAG_SOA` slot shift & live-cell compaction |
 | `wal_crc_lz4_dma.sv` | ~4k chk + LZ4 | 930 | 321 | 13 | 1× `RAMB36E2` + 3× `RAMB18E2` + 13× `RAM256X1S` | Exact `barely-nano` `WAL_CMT2` checksum + lossless LZ4 (`7.25×` on sparse B-Tree page) |

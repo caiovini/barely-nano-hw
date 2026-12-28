@@ -9,9 +9,9 @@ VERILATOR_FLAGS := --cc --exe --build -j 0 --Wall --Wno-DECLFILENAME \
 
 BUILD_DIR := build
 
-.PHONY: all build test clean lint synth \
+.PHONY: all build test clean lint synth synth_rino \
         test_blake2b test_ed25519 test_keccak test_keccak_anon test_ntt test_falcon512 \
-        test_btree test_wal_lz4 test_ingress test_rocc test_soc
+        test_btree test_wal_lz4 test_ingress test_rino_ingress test_rino_pool test_rocc test_soc
 
 all: test
 
@@ -26,6 +26,8 @@ build: $(BUILD_DIR)/tb_blake2b/Vblake2b_core \
        $(BUILD_DIR)/tb_btree_shift_dma/Vbtree_shift_dma \
        $(BUILD_DIR)/tb_wal_lz4/Vwal_crc_lz4_dma \
        $(BUILD_DIR)/tb_ingress/Vnano_ingress_filter \
+       $(BUILD_DIR)/tb_rino_ingress/Vrino_ingress_filter \
+       $(BUILD_DIR)/tb_rino_pool/Vrino_falcon_pool \
        $(BUILD_DIR)/tb_rocc/Vnano_rocc_accel \
        $(BUILD_DIR)/tb_soc/Vnano_axi4lite_soc
 
@@ -165,6 +167,34 @@ test_ingress: $(BUILD_DIR)/tb_ingress/Vnano_ingress_filter
 	@echo "=== Running Nano Ingress Filter Testbench ==="
 	./$(BUILD_DIR)/tb_ingress/Vnano_ingress_filter
 
+RINO_INGRESS_SRCS := rtl/crypto/keccak_f1600.sv \
+                     rtl/net/rino_ingress_filter.sv
+
+$(BUILD_DIR)/tb_rino_ingress/Vrino_ingress_filter: $(RINO_INGRESS_SRCS) tb/net/tb_rino_ingress.cpp
+	@mkdir -p $(BUILD_DIR)/tb_rino_ingress
+	$(VERILATOR) $(VERILATOR_FLAGS) --Mdir $(BUILD_DIR)/tb_rino_ingress \
+		--top-module rino_ingress_filter \
+		$(RINO_INGRESS_SRCS) $(CURDIR)/tb/net/tb_rino_ingress.cpp
+
+test_rino_ingress: $(BUILD_DIR)/tb_rino_ingress/Vrino_ingress_filter
+	@echo "=== Running Pure-Rino Ingress Filter Testbench ==="
+	./$(BUILD_DIR)/tb_rino_ingress/Vrino_ingress_filter
+
+RINO_POOL_SRCS := rtl/crypto/keccak_f1600.sv \
+                  rtl/crypto/ntt_12289.sv \
+                  rtl/crypto/falcon512_verify.sv \
+                  rtl/soc/rino_falcon_pool.sv
+
+$(BUILD_DIR)/tb_rino_pool/Vrino_falcon_pool: $(RINO_POOL_SRCS) tb/soc/tb_rino_falcon_pool.cpp
+	@mkdir -p $(BUILD_DIR)/tb_rino_pool
+	$(VERILATOR) $(VERILATOR_FLAGS) --Mdir $(BUILD_DIR)/tb_rino_pool \
+		--top-module rino_falcon_pool \
+		$(RINO_POOL_SRCS) $(CURDIR)/tb/soc/tb_rino_falcon_pool.cpp
+
+test_rino_pool: $(BUILD_DIR)/tb_rino_pool/Vrino_falcon_pool
+	@echo "=== Running 4-Lane Falcon-512 Verification Pool Testbench ==="
+	./$(BUILD_DIR)/tb_rino_pool/Vrino_falcon_pool
+
 # ----------------------------------------------------------------------------
 # Phase 3.1: RISC-V RoCC Custom-0 Coprocessor Wrapper
 # ----------------------------------------------------------------------------
@@ -214,7 +244,7 @@ test_soc: $(BUILD_DIR)/tb_soc/Vnano_axi4lite_soc
 # Aggregate Targets
 # ----------------------------------------------------------------------------
 test: test_blake2b test_ed25519 test_keccak test_keccak_anon test_ntt test_falcon512 \
-      test_btree test_wal_lz4 test_ingress test_rocc test_soc
+      test_btree test_wal_lz4 test_ingress test_rino_ingress test_rino_pool test_rocc test_soc
 	@echo "=== ALL PHASE 1, 2 & 3 TESTS PASSED ==="
 
 lint:
@@ -226,6 +256,8 @@ lint:
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module btree_shift_dma rtl/btree/btree_shift_dma.sv
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module wal_crc_lz4_dma rtl/storage/wal_crc_lz4_dma.sv
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module nano_ingress_filter $(INGRESS_SRCS)
+	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module rino_ingress_filter $(RINO_INGRESS_SRCS)
+	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module rino_falcon_pool $(RINO_POOL_SRCS)
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module nano_rocc_accel $(ROCC_SRCS)
 	$(VERILATOR) --lint-only --Wall --Wno-DECLFILENAME --top-module nano_axi4lite_soc $(SOC_SRCS)
 
@@ -251,6 +283,15 @@ synth:
 	@echo "=== Synthesizing hw_work_queue (UltraScale+) ==="
 	$(YOSYS) -q -l $(BUILD_DIR)/synth/hw_work_queue.log -p "read_verilog -sv rtl/soc/hw_work_queue.sv; synth_xilinx -family xcup -top hw_work_queue; stat"
 	@echo "=== Synthesis reports written to $(BUILD_DIR)/synth/*.log ==="
+
+# Pure-Rino (Falcon-512 + SHAKE256, no Blake2b/Ed25519) UltraScale+ synthesis
+synth_rino:
+	@mkdir -p $(BUILD_DIR)/synth
+	@echo "=== Synthesizing rino keccak_f1600 (UltraScale+) ==="
+	$(YOSYS) -q -l $(BUILD_DIR)/synth/rino_keccak_f1600.log -p "read_verilog -sv rtl/crypto/keccak_f1600.sv; synth_xilinx -family xcup -top keccak_f1600; stat"
+	@echo "=== Synthesizing rino ping-pong ntt_12289 (UltraScale+) ==="
+	$(YOSYS) -q -l $(BUILD_DIR)/synth/rino_ntt_12289.log -p "read_verilog -sv rtl/crypto/ntt_12289.sv; synth_xilinx -family xcup -top ntt_12289; stat"
+	@echo "=== Rino synthesis reports written to $(BUILD_DIR)/synth/rino_*.log ==="
 
 clean:
 	rm -rf $(BUILD_DIR)

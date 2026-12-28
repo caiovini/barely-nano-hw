@@ -334,198 +334,249 @@ module ntt_12289 (
     endfunction
 
     // -------------------------------------------------------------------------
-    // True Dual-Port Synchronous 512 x 14-bit Polynomial BRAM (1 x RAMB18E2)
+    // Dual-Bank Ping-Pong Synchronous 512 x 14-bit BRAM (2 x RAMB18E2)
+    // Achieves 1 full radix-2 butterfly/cycle with 0 extra DSP48E2 slices.
     // -------------------------------------------------------------------------
-    logic [13:0] poly_mem [0:511];
-    logic [8:0]  pa_addr, pb_addr;
-    logic        pa_we,   pb_we;
-    logic [13:0] pa_wdata, pb_wdata;
-    logic [13:0] pa_rdata, pb_rdata;
+    logic [13:0] bank0 [0:511];
+    logic [13:0] bank1 [0:511];
+
+    logic [8:0]  b0a_addr, b0b_addr, b1a_addr, b1b_addr;
+    logic        b0a_we,   b0b_we,   b1a_we,   b1b_we;
+    logic [13:0] b0a_wdata, b0b_wdata, b1a_wdata, b1b_wdata;
+    logic [13:0] b0a_rdata, b0b_rdata, b1a_rdata, b1b_rdata;
 
     always_ff @(posedge clk) begin
-        if (pa_we) poly_mem[pa_addr] <= pa_wdata;
-        pa_rdata <= poly_mem[pa_addr];
+        if (b0a_we) bank0[b0a_addr] <= b0a_wdata;
+        b0a_rdata <= bank0[b0a_addr];
     end
-
     always_ff @(posedge clk) begin
-        if (pb_we) poly_mem[pb_addr] <= pb_wdata;
-        pb_rdata <= poly_mem[pb_addr];
+        if (b0b_we) bank0[b0b_addr] <= b0b_wdata;
+        b0b_rdata <= bank0[b0b_addr];
+    end
+    always_ff @(posedge clk) begin
+        if (b1a_we) bank1[b1a_addr] <= b1a_wdata;
+        b1a_rdata <= bank1[b1a_addr];
+    end
+    always_ff @(posedge clk) begin
+        if (b1b_we) bank1[b1b_addr] <= b1b_wdata;
+        b1b_rdata <= bank1[b1b_addr];
     end
 
-    assign mem_rdata = pa_rdata;
+    logic active_bank; // Bank holding the most recent complete polynomial
+    assign mem_rdata = active_bank ? b1a_rdata : b0a_rdata;
 
     // -------------------------------------------------------------------------
-    // Radix-2 Butterfly FSM (2 cycles/butterfly with synchronous BRAM)
+    // Pipelined 1-Butterfly/Cycle Ping-Pong FSM
     // -------------------------------------------------------------------------
     typedef enum logic [2:0] {
         ST_IDLE,
-        ST_NTT_RD,
-        ST_NTT_WR,
-        ST_INTT_RD,
-        ST_INTT_WR,
-        ST_SCALE_RD,
-        ST_SCALE_WR
+        ST_NTT_PIPE,
+        ST_INTT_PIPE,
+        ST_SCALE_PIPE
     } state_t;
 
     state_t      state;
-    logic [3:0]  stage;     // 0..8 (9 stages for N=512)
-    logic [7:0]  bfly_idx;  // 0..255 butterflies per stage
-    logic [8:0]  scale_idx; // 0..511 scaling pass
+    logic [3:0]  stage;      // 0..8 (9 stages for N=512)
+    logic [8:0]  issue_cnt;  // 0..256 (0..255 issue reads, 256 flush last write)
+    logic [9:0]  scale_cnt;  // 0..512 (0..511 issue reads, 512 flush last write)
+
+    // 1-cycle pipeline metadata matching synchronous BRAM read latency
+    logic        pipe_valid;
+    logic [8:0]  prev_u, prev_v, prev_tw;
+    logic [8:0]  prev_scale;
 
     assign busy = (state != ST_IDLE);
 
-    // Compute butterfly indices (idx_u, idx_v, twiddle_idx) combinationally
+    // Combinational butterfly index generator for current issue_cnt[7:0]
     logic [8:0]  idx_u, idx_v, tw_idx;
+    logic [13:0] src_u, src_v;
     logic [13:0] tw_val, out_u, out_v, scaled_val;
+
+    assign src_u = active_bank ? b1a_rdata : b0a_rdata;
+    assign src_v = active_bank ? b1b_rdata : b0b_rdata;
 
     always_comb begin
         logic [8:0]  half_len;
         logic [8:0]  grp_idx;
         logic [8:0]  pos_in_grp;
+        logic [7:0]  bidx;
         logic [13:0] vt;
         logic [13:0] diff_uv;
 
+        bidx    = issue_cnt[7:0];
         vt      = 14'd0;
         diff_uv = 14'd0;
 
-        if (state == ST_NTT_RD || state == ST_NTT_WR) begin
+        if (state == ST_NTT_PIPE) begin
             half_len   = 9'd256 >> stage;
-            grp_idx    = {1'b0, bfly_idx} >> (4'd8 - stage);
-            pos_in_grp = {1'b0, bfly_idx} & (half_len - 9'd1);
+            grp_idx    = {1'b0, bidx} >> (4'd8 - stage);
+            pos_in_grp = {1'b0, bidx} & (half_len - 9'd1);
             idx_u      = (grp_idx << (4'd9 - stage)) + pos_in_grp;
             idx_v      = idx_u + half_len;
             tw_idx     = (9'd1 << stage) + grp_idx;
 
-            tw_val = get_gmb(tw_idx);
-            vt     = mod_mul(pb_rdata, tw_val);
-            out_u  = mod_add(pa_rdata, vt);
-            out_v  = mod_sub(pa_rdata, vt);
+            tw_val = get_gmb(prev_tw);
+            vt     = mod_mul(src_v, tw_val);
+            out_u  = mod_add(src_u, vt);
+            out_v  = mod_sub(src_u, vt);
         end else begin
             half_len   = 9'd1 << stage;
-            grp_idx    = {1'b0, bfly_idx} >> stage;
-            pos_in_grp = {1'b0, bfly_idx} & (half_len - 9'd1);
+            grp_idx    = {1'b0, bidx} >> stage;
+            pos_in_grp = {1'b0, bidx} & (half_len - 9'd1);
             idx_u      = (grp_idx << (stage + 4'd1)) + pos_in_grp;
             idx_v      = idx_u + half_len;
             tw_idx     = (9'd256 >> stage) + grp_idx;
 
-            tw_val  = get_igmb(tw_idx);
-            diff_uv = mod_sub(pa_rdata, pb_rdata);
-            out_u   = mod_add(pa_rdata, pb_rdata);
+            tw_val  = get_igmb(prev_tw);
+            diff_uv = mod_sub(src_u, src_v);
+            out_u   = mod_add(src_u, src_v);
             out_v   = mod_mul(diff_uv, tw_val);
         end
 
-        scaled_val = mod_mul(pa_rdata, INV_N);
+        scaled_val = mod_mul(src_u, INV_N);
     end
 
-    // Synchronous Dual-Port BRAM Mux
+    // Ping-pong BRAM port routing: read src = active_bank, write dst = ~active_bank
     always_comb begin
-        pa_we    = 1'b0;
-        pa_addr  = mem_addr;
-        pa_wdata = mem_wdata;
-        pb_we    = 1'b0;
-        pb_addr  = idx_v;
-        pb_wdata = out_v;
+        b0a_we    = 1'b0; b0b_we    = 1'b0;
+        b1a_we    = 1'b0; b1b_we    = 1'b0;
+        b0a_addr  = mem_addr; b0b_addr = idx_v;
+        b1a_addr  = mem_addr; b1b_addr = idx_v;
+        b0a_wdata = mem_wdata; b0b_wdata = out_v;
+        b1a_wdata = mem_wdata; b1b_wdata = out_v;
 
         case (state)
             ST_IDLE: begin
-                pa_we    = mem_we;
-                pa_addr  = mem_addr;
-                pa_wdata = mem_wdata;
+                if (!active_bank) begin
+                    b0a_we    = mem_we;
+                    b0a_addr  = mem_addr;
+                    b0a_wdata = mem_wdata;
+                end else begin
+                    b1a_we    = mem_we;
+                    b1a_addr  = mem_addr;
+                    b1a_wdata = mem_wdata;
+                end
             end
-            ST_NTT_RD, ST_INTT_RD: begin
-                pa_addr = idx_u;
-                pb_addr = idx_v;
+
+            ST_NTT_PIPE, ST_INTT_PIPE: begin
+                if (!active_bank) begin
+                    // Read bank0, write bank1
+                    b0a_addr  = idx_u;
+                    b0b_addr  = idx_v;
+                    b1a_we    = pipe_valid;
+                    b1a_addr  = prev_u;
+                    b1a_wdata = out_u;
+                    b1b_we    = pipe_valid;
+                    b1b_addr  = prev_v;
+                    b1b_wdata = out_v;
+                end else begin
+                    // Read bank1, write bank0
+                    b1a_addr  = idx_u;
+                    b1b_addr  = idx_v;
+                    b0a_we    = pipe_valid;
+                    b0a_addr  = prev_u;
+                    b0a_wdata = out_u;
+                    b0b_we    = pipe_valid;
+                    b0b_addr  = prev_v;
+                    b0b_wdata = out_v;
+                end
             end
-            ST_NTT_WR, ST_INTT_WR: begin
-                pa_we    = 1'b1;
-                pa_addr  = idx_u;
-                pa_wdata = out_u;
-                pb_we    = 1'b1;
-                pb_addr  = idx_v;
-                pb_wdata = out_v;
+
+            ST_SCALE_PIPE: begin
+                if (!active_bank) begin
+                    b0a_addr  = scale_cnt[8:0];
+                    b1a_we    = pipe_valid;
+                    b1a_addr  = prev_scale;
+                    b1a_wdata = scaled_val;
+                end else begin
+                    b1a_addr  = scale_cnt[8:0];
+                    b0a_we    = pipe_valid;
+                    b0a_addr  = prev_scale;
+                    b0a_wdata = scaled_val;
+                end
             end
-            ST_SCALE_RD: begin
-                pa_addr = scale_idx;
-            end
-            ST_SCALE_WR: begin
-                pa_we    = 1'b1;
-                pa_addr  = scale_idx;
-                pa_wdata = scaled_val;
-            end
+
             default: ;
         endcase
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state     <= ST_IDLE;
-            stage     <= 4'd0;
-            bfly_idx  <= 8'd0;
-            scale_idx <= 9'd0;
-            done      <= 1'b0;
+            state       <= ST_IDLE;
+            active_bank <= 1'b0;
+            stage       <= 4'd0;
+            issue_cnt   <= 9'd0;
+            scale_cnt   <= 10'd0;
+            pipe_valid  <= 1'b0;
+            prev_u      <= 9'd0;
+            prev_v      <= 9'd0;
+            prev_tw     <= 9'd0;
+            prev_scale  <= 9'd0;
+            done        <= 1'b0;
         end else begin
             done <= 1'b0;
 
             case (state)
                 ST_IDLE: begin
+                    pipe_valid <= 1'b0;
                     if (start) begin
-                        stage    <= 4'd0;
-                        bfly_idx <= 8'd0;
-                        state    <= is_intt ? ST_INTT_RD : ST_NTT_RD;
+                        stage     <= 4'd0;
+                        issue_cnt <= 9'd0;
+                        state     <= is_intt ? ST_INTT_PIPE : ST_NTT_PIPE;
                     end
                 end
 
-                ST_NTT_RD: begin
-                    state <= ST_NTT_WR;
-                end
-
-                ST_NTT_WR: begin
-                    if (bfly_idx == 8'd255) begin
-                        bfly_idx <= 8'd0;
+                ST_NTT_PIPE: begin
+                    if (issue_cnt < 9'd256) begin
+                        pipe_valid <= 1'b1;
+                        prev_u     <= idx_u;
+                        prev_v     <= idx_v;
+                        prev_tw    <= tw_idx;
+                        issue_cnt  <= issue_cnt + 9'd1;
+                    end else begin
+                        // Final write for butterfly 255 commits on this edge
+                        pipe_valid  <= 1'b0;
+                        active_bank <= ~active_bank;
+                        issue_cnt   <= 9'd0;
                         if (stage == 4'd8) begin
                             done  <= 1'b1;
                             state <= ST_IDLE;
                         end else begin
                             stage <= stage + 4'd1;
-                            state <= ST_NTT_RD;
                         end
-                    end else begin
-                        bfly_idx <= bfly_idx + 8'd1;
-                        state    <= ST_NTT_RD;
                     end
                 end
 
-                ST_INTT_RD: begin
-                    state <= ST_INTT_WR;
-                end
-
-                ST_INTT_WR: begin
-                    if (bfly_idx == 8'd255) begin
-                        bfly_idx <= 8'd0;
+                ST_INTT_PIPE: begin
+                    if (issue_cnt < 9'd256) begin
+                        pipe_valid <= 1'b1;
+                        prev_u     <= idx_u;
+                        prev_v     <= idx_v;
+                        prev_tw    <= tw_idx;
+                        issue_cnt  <= issue_cnt + 9'd1;
+                    end else begin
+                        pipe_valid  <= 1'b0;
+                        active_bank <= ~active_bank;
+                        issue_cnt   <= 9'd0;
                         if (stage == 4'd8) begin
-                            scale_idx <= 9'd0;
-                            state     <= ST_SCALE_RD;
+                            scale_cnt <= 10'd0;
+                            state     <= ST_SCALE_PIPE;
                         end else begin
                             stage <= stage + 4'd1;
-                            state <= ST_INTT_RD;
                         end
-                    end else begin
-                        bfly_idx <= bfly_idx + 8'd1;
-                        state    <= ST_INTT_RD;
                     end
                 end
 
-                ST_SCALE_RD: begin
-                    state <= ST_SCALE_WR;
-                end
-
-                ST_SCALE_WR: begin
-                    if (scale_idx == 9'd511) begin
-                        done  <= 1'b1;
-                        state <= ST_IDLE;
+                ST_SCALE_PIPE: begin
+                    if (scale_cnt < 10'd512) begin
+                        pipe_valid <= 1'b1;
+                        prev_scale <= scale_cnt[8:0];
+                        scale_cnt  <= scale_cnt + 10'd1;
                     end else begin
-                        scale_idx <= scale_idx + 9'd1;
-                        state     <= ST_SCALE_RD;
+                        pipe_valid  <= 1'b0;
+                        active_bank <= ~active_bank;
+                        done        <= 1'b1;
+                        state       <= ST_IDLE;
                     end
                 end
 
